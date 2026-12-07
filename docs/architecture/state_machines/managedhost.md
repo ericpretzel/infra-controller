@@ -832,7 +832,7 @@ stateDiagram-v2
     [*] --> SuppressingSiteExplorer
     SuppressingSiteExplorer --> DeconfiguringHost : Site Explorer acknowledges suppressions
     DeconfiguringHost --> DeconfiguringDpus : Host firmware configuration reset
-    DeconfiguringDpus --> SuppressingOobDhcp : DPUs run preingestion BFB
+    DeconfiguringDpus --> SuppressingOobDhcp : DPU UEFI reset applied and DPUs restarted
     SuppressingOobDhcp --> PowerCyclingHost : OOB DHCP suppressions recorded
     PowerCyclingHost --> PoweringOnHost : AC power cycle accepted
     PoweringOnHost --> WaitingForOobDhcpAcknowledgement : Host power state is On after power cycle
@@ -847,8 +847,11 @@ stateDiagram-v2
 
 `DeconfiguringHost` disables lockdown, unlocks managed SuperNICs, resets UEFI
 settings, and clears the host UEFI password. `DeconfiguringDpus` removes DPF
-resources when applicable and installs the vanilla `preingestion.bfb` on every
-DPU.
+resources when applicable, then stages the BlueField UEFI variable reset (and,
+where supported, the eMMC/NVMe wipe) on every DPU BMC, restarts the DPU, and
+waits for the restart to settle. It does not install a DPU image. The later
+`FactoryResettingBmcs` step completes the BlueField factory reset on the DPU
+BMC.
 
 The OOB DHCP wait checks the host and DPU OOB interface MACs, and the BMC DHCP
 wait checks the host and DPU BMC MACs. Each DHCP wait advances after every MAC

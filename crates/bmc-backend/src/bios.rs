@@ -115,6 +115,16 @@ impl BackendBios<'_> {
             Self::Drivers(bios) => bios.reset().await,
         }
     }
+
+    /// See [`Bios::wipe_storage`]. libredfish has no storage wipe and its
+    /// BlueField client does not implement `set_bios`, so only the drivers
+    /// backend can stage it.
+    pub async fn wipe_storage(&self) -> Result<DriverOutcome, PlatformError> {
+        match self {
+            Self::Libredfish(_) => Err(PlatformError::Unsupported),
+            Self::Drivers(bios) => bios.wipe_storage().await,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -127,6 +137,26 @@ mod tests {
     use mac_address::MacAddress;
 
     use super::*;
+
+    #[tokio::test]
+    async fn libredfish_bios_cannot_wipe_storage() {
+        let sim = Arc::new(RedfishSim::default());
+        let access = BmcAccessInfo {
+            host: "127.0.0.1".to_string(),
+            port: Some(443),
+            mac_address: MacAddress::new([2, 0, 0, 0, 0, 2]),
+        };
+        let bmc = BackendBmc::from(
+            sim.client_by_info(&access)
+                .await
+                .expect("sim client builds"),
+        );
+
+        assert_eq!(
+            bmc.bios().expect("bios").wipe_storage().await,
+            Err(PlatformError::Unsupported)
+        );
+    }
 
     #[tokio::test]
     async fn libredfish_bios_change_and_clear_uefi_password_complete() {

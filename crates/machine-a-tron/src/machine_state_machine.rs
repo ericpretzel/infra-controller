@@ -1678,8 +1678,7 @@ pub enum OsImage {
     DpuAgent,
     /// This is the scout image and can be run on hosts via PXE but should not be installed
     Scout,
-    /// The vanilla pre-ingestion BFB that decommissioning installs on a DPU. It boots but runs
-    /// no NICo agent.
+    /// The vanilla pre-ingestion BFB on a DPU. It boots but runs no NICo agent.
     PreIngestionBfb,
 }
 

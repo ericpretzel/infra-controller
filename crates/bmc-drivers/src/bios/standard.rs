@@ -108,6 +108,11 @@ where
         Err(PlatformError::Unsupported)
     }
 
+    /// Redfish has no standard storage wipe.
+    async fn wipe_storage(&self, _cx: &OpCx<'_, B>) -> Result<DriverOutcome, PlatformError> {
+        Err(PlatformError::Unsupported)
+    }
+
     /// Redfish has no standard infinite-boot setting, so there is nothing to
     /// report.
     async fn infinite_boot_enabled(

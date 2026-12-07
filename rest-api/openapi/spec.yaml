@@ -13461,7 +13461,7 @@ paths:
         '404':
           $ref: '#/components/responses/NotFoundError'
         '412':
-          description: The Machine is assigned to an Instance, is not in the required Core state, or its DPUs do not support the required BFB installation.
+          description: The Machine is assigned to an Instance, or is not in the required Core state.
           content:
             application/json:
               schema:
@@ -13484,8 +13484,7 @@ paths:
       description: |-
         Start decommissioning a Machine that is not assigned to an Instance.
         The Machine must be in Core's `Ready`
-        state, and every attached DPU must support BFB installation through
-        Redfish. The operation is asynchronous; use the Machine status to
+        state. The operation is asynchronous; use the Machine status to
         observe workflow progress.
 
         Org must have an Infrastructure Provider entity and own the Site that
@@ -17568,8 +17567,7 @@ paths:
 
         You must be a Provider Admin in the Org that owns the Site, and the Site
         must be Registered. Core requires the component to be `Ready`.
-        For `Compute`, the host must not be assigned to an Instance, and every attached DPU must
-        support BFB installation through Redfish. For `NVSwitch` and `PowerShelf`,
+        For `Compute`, the host must not be assigned to an Instance. For `NVSwitch` and `PowerShelf`,
         no managed host in the component's rack may be assigned to an instance.
         `NVSwitch` also requires Core's RMS component-manager backend.
         Failed preconditions return 412.

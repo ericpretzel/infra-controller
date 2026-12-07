@@ -15,7 +15,6 @@ This procedure uses `nico-admin-cli` against the Core gRPC API.
   - Host and DPU BMC credentials
   - Site-wide credentials
 - Release any instance and ensure the managed host has reached the `Ready` state. Hosts are already sanitized by NICo during the process of returning to `Ready`.
-- Every DPU BMC must support BFB installation via Redfish.
 
 ## Start decommissioning
 
@@ -36,20 +35,6 @@ nico-admin-cli -a <api-url> managed-host show <host-machine-id>
 
 **Expected result**: Successful decommissioning ends in `Decommissioning/Decommissioned`.
 If progress stops or errors persist, refer to [Troubleshooting](index.md#troubleshooting).
-
-### Missing BFB Installation Task
-
-If the host remains in `Decommissioning/DeconfiguringDpus`, check the
-per-DPU `WaitForInstallComplete` state and the recorded Redfish task ID.
-Repeated HTTP 404 responses for that task match
-[issue #8340](https://github.com/dsx-ai-factory/infra-controller/issues/8340).
-A missing task is not proof that the BFB installation succeeded. NICo cannot
-advance that step without confirming completion.
-
-Preserve the task ID, DPU BMC logs, reset history, and NICo state. Have the
-lifecycle owner verify the installed image and agree a recovery or reinstall
-before changing state. Do not force-delete the host or manually mark it
-decommissioned to bypass an unverified DPU reset.
 
 ### Unsupported Power Cycle
 
@@ -79,8 +64,11 @@ NICo performs these operations in order:
 1. Clears the host UEFI administrator password. If the platform schedules a
    Redfish job, NICo restarts the host and waits for the job to complete.
 1. Deletes DPF resources when DPF provisioned the host.
-1. Installs the vanilla `preingestion.bfb` on every DPU through Redfish and
-   waits for each DPU to boot.
+1. Stages the DPU UEFI variable reset on every DPU BMC. On BlueField-3 DPUs
+   managed through the `drivers` BMC backend, it also stages an eMMC and NVMe
+   wipe. NICo then restarts each DPU so UEFI applies the staged settings, and
+   waits for the restart to settle (`dpu_wait_time`). BlueField-4 DPUs and the
+   default `libredfish` backend skip the storage wipe and log a warning.
 1. Suppresses DHCP for host and DPU OOB
    interfaces, then power cycles the machine. DHCP Request packets coming from these interface MACs are dropped.
 1. Suppresses DHCP for the host and DPU BMC interfaces.
@@ -98,7 +86,8 @@ The workflow aims for the following state:
 | Host UEFI administrator password | Empty |
 | Host and DPU BMCs | Factory defaults |
 | SuperNIC lockdown | Unlocked |
-| DPU operating system | Vanilla `preingestion.bfb` |
+| DPU UEFI variables | Reset to defaults |
+| DPU eMMC and NVMe storage | Wiped (BlueField-3 on the `drivers` BMC backend only) |
 
 NICo suppresses discovery and responses from its own DHCP service for the
 device's associated interfaces until you remove the suppressions with force-delete.
@@ -106,11 +95,20 @@ Endpoints can remain reachable if they use static IP addresses or receive an
 address from an external DHCP server. Complete any required network changes or
 physical hardware removal before force-deleting the device records.
 
-### DPU UEFI limitation
+### DPU reset limitations
 
-Decommissioning does not explicitly clear a DPU UEFI password. Installing the
-vanilla BFB and factory-resetting the DPU BMC are the implemented reset
-boundaries, but DPU UEFI password behavior can be platform-specific. Make sure the DPU UEFI password is known before running decommissioning.
+Decommissioning follows the BlueField factory reset procedure only as far as
+Redfish allows. It does not install an operating system on the DPU, so a DPU
+that is not wiped keeps its installed image until the next ingestion
+reinstalls it.
+
+- NICo does not reset the DPU NIC firmware configuration (the NIC TLV
+  reset). Reset it out of band if you need it.
+- NICo does not explicitly clear a DPU UEFI password. DPU UEFI password
+  behavior can be platform-specific. Make sure the DPU UEFI password is known
+  before running decommissioning.
+- A DPU that left DPF is not cleaned by DPF. NICo performs the reset above
+  after it deletes the DPF resources.
 
 ## After decommissioning
 

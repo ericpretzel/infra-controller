@@ -59,7 +59,8 @@ pub(crate) async fn restart_for_install<C: Callbacks>(
     }
 }
 
-/// File name of the vanilla BFB that NICo installs to decommission a DPU.
+/// File name of the vanilla BFB, which operators install to return a DPU to a
+/// clean pre-ingestion state.
 const PRE_INGESTION_BFB: &str = "preingestion.bfb";
 
 /// The OS image on a BlueField's disk.
@@ -68,8 +69,7 @@ pub enum DpuOsImage {
     /// A NICo-managed image that runs the DPU agent: `forge.bfb`, a DPF
     /// bundle, or the agent image a netboot installs.
     Managed,
-    /// The vanilla pre-ingestion BFB that decommissioning installs. It runs no
-    /// NICo agent.
+    /// The vanilla pre-ingestion BFB. It runs no NICo agent.
     PreIngestion,
 }
 

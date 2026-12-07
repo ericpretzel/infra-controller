@@ -144,6 +144,15 @@ where
             .await
     }
 
+    /// Stages the eMMC and NVMe wipes, which UEFI performs on the next boot.
+    async fn wipe_storage(&self, cx: &OpCx<'_, B>) -> Result<DriverOutcome, PlatformError> {
+        cx.stage_bios_attributes(&attribute_map([
+            ("EmmcWipe", json!(true)),
+            ("NvmeWipe", json!(true)),
+        ]))
+        .await
+    }
+
     /// Written unconditionally: the password attributes are write-only, so a
     /// value that happens to read back must still be sent.
     async fn change_uefi_password(
@@ -261,6 +270,23 @@ mod tests {
                 "{scenario}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn reset_and_wipe_stage_the_factory_reset_attributes() {
+        let bmc = bluefield(json!({})).await;
+        let cx = bmc.cx().await;
+
+        BlueFieldBios.reset(&cx).await.expect("reset stages");
+        BlueFieldBios.wipe_storage(&cx).await.expect("wipe stages");
+
+        assert_eq!(
+            bmc.writes().iter().map(body).collect::<Vec<_>>(),
+            [
+                json!({"Attributes": {"ResetEfiVars": true}}),
+                json!({"Attributes": {"EmmcWipe": true, "NvmeWipe": true}}),
+            ]
+        );
     }
 
     #[tokio::test]

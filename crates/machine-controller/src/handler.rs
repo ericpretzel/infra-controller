@@ -1767,6 +1767,7 @@ impl MachineStateHandler {
                         mh_snapshot,
                         ctx,
                         self.dpu_handler.dpf_sdk.as_deref(),
+                        self.reachability_params.dpu_wait_time,
                     )
                     .await
                 }

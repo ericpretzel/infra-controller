@@ -208,8 +208,7 @@ DecommissionMachine Decommission a Machine
 
 Start decommissioning a Machine that is not assigned to an Instance.
 The Machine must be in Core's `Ready`
-state, and every attached DPU must support BFB installation through
-Redfish. The operation is asynchronous; use the Machine status to
+state. The operation is asynchronous; use the Machine status to
 observe workflow progress.
 
 Org must have an Infrastructure Provider entity and own the Site that

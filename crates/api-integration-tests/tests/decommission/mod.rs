@@ -1219,7 +1219,6 @@ async fn cycles(
         &rms_client_config,
     ));
     let mut nvos_jobs = BTreeSet::new();
-    let mut bfb_tasks: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for cycle in 1..=2 {
         let (converged, before_admission) = ready_fingerprint(client, host, &ready).await?;
         eyre::ensure!(
@@ -1358,12 +1357,9 @@ async fn cycles(
             converged && before_admission == at_admission,
             "ready/boot fingerprint changed during baseline capture"
         );
-        // Observe each BFB boot while Core is still deconfiguring DPUs. Later
-        // OOB suppression prevents PXE completion after the Aux power cycle.
-        // Poll observers concurrently with admission so the other component RPCs
-        // cannot delay observation of the short-lived pre-suppression boot.
-        let ((boot_pre_ingestion, os_pre_ingestion), aux_power, terminal, ()) = tokio::try_join!(
-            observe_pre_ingestion_boots(&http, bmc_addr, host, credentials.as_ref(), &os_before),
+        // Poll the Aux observer concurrently with admission so the other
+        // component RPCs cannot delay observation of the power cycle.
+        let (aux_power, terminal, ()) = tokio::try_join!(
             observe_aux_power_cycle(client, host, bmc_addr.port(), &aux_before),
             wait_for_view(env, client, host, ViewTarget::Decommissioned),
             async {
@@ -1388,13 +1384,6 @@ async fn cycles(
                 Ok::<(), eyre::Report>(())
             },
         )?;
-        assert_new_boot(
-            &boot_before,
-            &os_before,
-            &boot_pre_ingestion,
-            &os_pre_ingestion,
-        );
-        assert_new_dpu_os_generation(&os_before, &os_pre_ingestion);
         let aux_terminal = aux_power_generations(host)?;
         let switch_reboot_terminal = switch
             .switch_reboot_generation()
@@ -1589,11 +1578,12 @@ async fn cycles(
                 "BMC factory reset must apply exactly once for {mac}"
             );
         }
-        assert_dpu_images(host, "pre_ingestion_bfb")?;
-        let os_terminal = dpu_os_generations(host, bmc_mock::DpuOsImage::PreIngestion)?;
+        // Decommissioning factory-resets the DPU instead of installing an image.
+        assert_dpu_images(host, "dpu_agent")?;
+        let os_terminal = dpu_os_generations(host, bmc_mock::DpuOsImage::Managed)?;
         assert_eq!(
-            os_terminal, os_pre_ingestion,
-            "Aux reboot changed the installed BFB"
+            os_terminal, os_before,
+            "decommissioning installed a DPU image"
         );
         let host_effects = &terminal_effects[&host.host_info().bmc_mac_address.to_string()];
         let bios = host_effects
@@ -1608,56 +1598,7 @@ async fn cycles(
         assert_eq!(bios_terminal["embedded_uefi_shell"], "Enabled");
         assert_eq!(bios_terminal["uefi_password_unset"], true);
         let boot_terminal = offline_dpu_boot_evidence(host, &terminal_effects, "OSBootStarted")?;
-        assert_new_boot(
-            &boot_pre_ingestion,
-            &os_pre_ingestion,
-            &boot_terminal,
-            &os_terminal,
-        );
-        let task_states: Vec<Value> = sqlx::query_scalar(
-            "SELECT state #> '{decommissioning_state,dpu_states}' FROM machine_state_history
-             WHERE object_id = $1 AND id > $2
-               AND state #> '{decommissioning_state,dpu_states}' IS NOT NULL ORDER BY id",
-        )
-        .bind(host_id)
-        .bind(host_history_cutoff)
-        .fetch_all(&env.db_pool)
-        .await?;
-        for (dpu, info) in host.dpus().iter().zip(&host.host_info().dpus) {
-            let id = dpu
-                .observed_machine_id()
-                .context("DPU has no machine id")?
-                .to_string();
-            let mut current_tasks: BTreeSet<String> = task_states
-                .iter()
-                .filter_map(|states| states[&id]["task_id"].as_str().map(ToOwned::to_owned))
-                .collect();
-            assert_eq!(current_tasks.len(), 1, "expected one BFB task for DPU {id}");
-            let task_id = current_tasks
-                .pop_first()
-                .context("BFB task absent from controller history")?;
-            assert!(
-                bfb_tasks
-                    .entry(info.bmc_mac_address.to_string())
-                    .or_default()
-                    .insert(task_id),
-                "DPU BFB task reused across cycles"
-            );
-        }
-        for (mac, tasks) in &bfb_tasks {
-            for task in tasks {
-                assert_eq!(
-                    terminal_effects[mac].tasks.get(task).copied(),
-                    Some(bmc_mock::BmcTaskState::Completed),
-                    "offline BFB task did not complete: mac={mac}, task={task}"
-                );
-            }
-        }
-        assert_eq!(
-            dpu_os_generations(host, bmc_mock::DpuOsImage::PreIngestion)?,
-            os_terminal,
-            "offline task observation changed a DPU installation"
-        );
+        assert_new_boot(&boot_before, &os_before, &boot_terminal, &os_terminal);
         let histories: Vec<Value> = sqlx::query_scalar(
             "SELECT jsonb_build_object('kind', 'machine', 'object_id', object_id,
                  'state', state, 'version', state_version, 'time', timestamp::text)
@@ -1717,12 +1658,9 @@ async fn cycles(
                 "bios": bios_terminal,
                 "bmc_effects": terminal_effects,
                 "bmc_reset_generations": reset_generations_terminal,
-                "dpu_boot_pre_ingestion": boot_pre_ingestion,
                 "dpu_boot": boot_terminal,
                 "dpu_os_generations_before": os_before,
-                "dpu_os_generations_pre_ingestion": os_pre_ingestion,
                 "dpu_os_generations_terminal": os_terminal,
-                "bfb_tasks": bfb_tasks,
                 "fabric_reset": {
                     "is_primary": fabric_terminal.is_primary,
                     "reset_generation": fabric_terminal.reset_generation,
@@ -1922,20 +1860,11 @@ async fn cycles(
         )
         .await?;
         assert_new_boot(&boot_terminal, &os_terminal, &boot_rebuilt, &os_rebuilt);
-        assert_completed_bfb_tasks(
-            &http,
-            bmc_addr,
-            host,
-            credentials.as_ref(),
-            false,
-            &bfb_tasks,
-        )
-        .await?;
         assert_dpu_images(host, "dpu_agent")?;
         assert_eq!(
             dpu_os_generations(host, bmc_mock::DpuOsImage::Managed)?,
             os_rebuilt,
-            "retained completed task polling replayed a DPU installation"
+            "post-rebuild polling replayed a DPU installation"
         );
 
         let new_generations = generations(env).await?;
@@ -1999,10 +1928,8 @@ async fn cycles(
                 "bmc_reset_generations": reset_generations_terminal,
                 "dpu_boot": boot_rebuilt,
                 "dpu_os_generations_before": os_before,
-                "dpu_os_generations_pre_ingestion": os_pre_ingestion,
                 "dpu_os_generations_terminal": os_terminal,
                 "dpu_os_generations_rebuilt": os_rebuilt,
-                "bfb_tasks": bfb_tasks,
                 "fabric_maintenance": fabric_maintenance,
                 "fabric_before": {
                     "is_primary": fabric_before.is_primary,
@@ -2470,80 +2397,6 @@ async fn dpu_boot_evidence(
     Ok(observations)
 }
 
-/// Capture the BFB's completed boot before Core suppresses OOB DHCP and cycles
-/// power. Each DPU is observed independently because Core deconfigures them
-/// sequentially; waiting for both to boot before reading can miss the first.
-async fn observe_pre_ingestion_boots(
-    http: &reqwest::Client,
-    bmc_addr: SocketAddr,
-    host: &DeviceHandle,
-    reader: &dyn CredentialReader,
-    before: &BTreeMap<String, u64>,
-) -> eyre::Result<(BTreeMap<String, Value>, BTreeMap<String, u64>)> {
-    assert_eq!(host.dpus().len(), 2);
-    let info = host.host_info();
-    let observed = futures::future::try_join_all(host.dpus().iter().zip(&info.dpus).map(
-        |(dpu, info)| async move {
-            let mac = info.bmc_mac_address.to_string();
-            let previous = *before
-                .get(&mac)
-                .context("DPU baseline generation missing")?;
-            let credentials =
-                probe_credentials(reader, info.bmc_mac_address, DeviceKind::Dpu, false).await?;
-            let ip = dpu.bmc_ip().context("DPU BMC address unavailable")?;
-            let deadline = Instant::now() + CONVERGENCE_TIMEOUT;
-            loop {
-                let status = dpu
-                    .dpu_os_status()
-                    .context("DPU disk status is unavailable")?;
-                if status.image == Some(bmc_mock::DpuOsImage::PreIngestion)
-                    && status.generation > previous
-                {
-                    // The convergence wait can exceed the session's 120s lifetime.
-                    let token = bmc_session_token(
-                        http,
-                        bmc_addr,
-                        ip,
-                        DeviceKind::Dpu,
-                        info.bmc_mac_address,
-                        &credentials,
-                    )
-                    .await?;
-                    let systems = system_resources(http, bmc_addr, ip, &token).await?;
-                    let progress = systems
-                        .iter()
-                        .find_map(|system| system.get("BootProgress"))
-                        .context("DPU system has no BootProgress")?;
-                    let current = dpu
-                        .dpu_os_status()
-                        .context("DPU disk status is unavailable")?;
-                    if current == status
-                        && progress["LastState"] == "OSRunning"
-                        && progress["LastStateTime"]
-                            .as_str()
-                            .is_some_and(|time| !time.is_empty())
-                    {
-                        return Ok::<_, eyre::Report>((mac, progress.clone(), status.generation));
-                    }
-                }
-                eyre::ensure!(
-                    Instant::now() < deadline,
-                    "timed out observing the pre-ingestion BFB boot for {mac}"
-                );
-                sleep(Duration::from_millis(25)).await;
-            }
-        },
-    ))
-    .await?;
-    let mut progress = BTreeMap::new();
-    let mut generations = BTreeMap::new();
-    for (mac, boot, generation) in observed {
-        assert!(progress.insert(mac.clone(), boot).is_none());
-        assert!(generations.insert(mac, generation).is_none());
-    }
-    Ok((progress, generations))
-}
-
 fn assert_new_boot(
     before: &BTreeMap<String, Value>,
     before_generations: &BTreeMap<String, u64>,
@@ -2564,46 +2417,6 @@ fn assert_new_boot(
             "DPU {mac} did not progress to a new boot state or image generation"
         );
     }
-}
-
-async fn assert_completed_bfb_tasks(
-    http: &reqwest::Client,
-    bmc_addr: SocketAddr,
-    host: &DeviceHandle,
-    reader: &dyn CredentialReader,
-    factory: bool,
-    tasks: &BTreeMap<String, BTreeSet<String>>,
-) -> eyre::Result<()> {
-    assert_eq!(tasks.len(), 2);
-    for (dpu, info) in host.dpus().iter().zip(&host.host_info().dpus) {
-        let mac = info.bmc_mac_address.to_string();
-        let credentials =
-            probe_credentials(reader, info.bmc_mac_address, DeviceKind::Dpu, factory).await?;
-        let ip = dpu.bmc_ip().context("DPU BMC address unavailable")?;
-        let token = bmc_session_token(
-            http,
-            bmc_addr,
-            ip,
-            DeviceKind::Dpu,
-            info.bmc_mac_address,
-            &credentials,
-        )
-        .await?;
-        for task in tasks.get(&mac).context("DPU BFB task not captured")? {
-            let path = format!("/redfish/v1/TaskService/Tasks/{task}");
-            let record = endpoint_json(http, bmc_addr, ip, &path, &token).await?;
-            assert_eq!(
-                record["Id"],
-                task.as_str(),
-                "unexpected task ID: kind=dpu, ip={ip}, mac={mac}"
-            );
-            assert_eq!(
-                record["TaskState"], "Completed",
-                "task did not complete: kind=dpu, ip={ip}, mac={mac}"
-            );
-        }
-    }
-    Ok(())
 }
 
 /// Applied Aux actions on the host and its two children. Ordinary ForceOff and

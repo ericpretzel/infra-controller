@@ -189,6 +189,7 @@ capability_operations!(bios: Bios {
     fn reset(&self) -> DriverOutcome;
     fn clear_pending(&self) -> DriverOutcome;
     fn clear_nvram(&self) -> DriverOutcome;
+    fn wipe_storage(&self) -> DriverOutcome;
     fn change_uefi_password(&self, current_password: &str, new_password: &str) -> DriverOutcome => [current_password, new_password];
     fn clear_uefi_password(&self, current_password: &str) -> DriverOutcome => [current_password];
     fn clear_tpm(&self) -> DriverOutcome;

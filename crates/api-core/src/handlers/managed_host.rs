@@ -70,30 +70,6 @@ pub(crate) async fn decommission_managed_host(
         .into());
     }
 
-    let dpus = db::machine::find_dpus_by_host_machine_id(&mut txn, &machine_id).await?;
-    let unsupported_dpus = dpus
-        .iter()
-        .filter(|dpu| !dpu.status.bmc_info.supports_bfb_install())
-        .map(|dpu| {
-            format!(
-                "{} (BMC firmware {})",
-                dpu.id,
-                dpu.status
-                    .bmc_info
-                    .firmware_version
-                    .as_deref()
-                    .unwrap_or("unknown")
-            )
-        })
-        .collect::<Vec<_>>();
-    if !unsupported_dpus.is_empty() {
-        return Err(CarbideError::FailedPrecondition(format!(
-            "managed host {machine_id} cannot be decommissioned because its dpus do not support bfb installation through redfish: {}",
-            unsupported_dpus.join(", ")
-        ))
-        .into());
-    }
-
     db::machine::set_decommission_requested(&mut txn, machine_id).await?;
     txn.commit().await?;
 

@@ -1849,8 +1849,19 @@ pub enum DeconfiguringHostState {
 #[serde(tag = "state", rename_all = "lowercase")]
 pub enum DeconfiguringDpuState {
     DeletingFromDpf,
+    /// Stages the BlueField UEFI reset and eMMC/NVMe wipe on the DPU BMC, then
+    /// restarts the DPU so UEFI applies them before the BMC factory reset.
+    StagingFactoryReset,
+    /// Waits for the restart that applies the staged factory reset to settle.
+    WaitingForDpuRestart,
+    /// Predecessor state from when decommissioning installed the vanilla BFB.
+    /// Persisted records resume at `StagingFactoryReset`.
     InstallingBfb,
-    WaitForInstallComplete { task_id: String },
+    /// Predecessor state; resumes at `StagingFactoryReset`.
+    WaitForInstallComplete {
+        task_id: String,
+    },
+    /// Predecessor state; resumes at `StagingFactoryReset`.
     WaitingForBootAfterBfbInstall,
     Complete,
 }

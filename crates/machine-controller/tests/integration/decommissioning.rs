@@ -15,15 +15,15 @@
  * limitations under the License.
  */
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use axum::Json;
+use axum::body::{Body, to_bytes};
 use axum::extract::Request;
-use axum::http::StatusCode;
+use axum::http::Method;
 use axum::middleware::{Next, from_fn};
-use axum::response::{IntoResponse as _, Response};
+use axum::response::Response;
 use bmc_mock::test_support::{TEST_MAC_POOL, serve_https};
 use bmc_mock::{DpuMachineInfo, DpuSettings, HardwareType, MachineInfo, MachineRouterOptions};
 use carbide_redfish::libredfish::test_support::RedfishSim;
@@ -33,53 +33,50 @@ use carbide_test_harness::prelude::*;
 use carbide_uuid::machine::DpuMachineId;
 use libredfish::model::service_root::RedfishVendor;
 use libredfish::{Endpoint, Redfish};
-use model::controller_outcome::PersistentStateHandlerOutcome;
 use model::machine::{DecommissioningState, DeconfiguringDpuState, ManagedHostState};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::env::Env;
 
-const TASKS: &str = "/redfish/v1/TaskService/Tasks";
-const EXPANDED_TASKS: &str = "/redfish/v1/TaskService/Tasks?$expand=.($levels=1)";
-const SAVED_ID: &str = "tracked-bfb-task";
-const SAVED_TASK: &str = "/redfish/v1/TaskService/Tasks/tracked-bfb-task";
-const REPLACEMENT_TASK: &str = "/redfish/v1/TaskService/Tasks/operator-retry";
-const IMAGE_URI: &str = "carbide-pxe.forge//public/blobs/internal/aarch64/preingestion.bfb";
-const DPU_OS: &str = "redfish/v1/UpdateService/FirmwareInventory/DPU_OS";
+const BIOS_SETTINGS: &str = "/Bios/Settings";
+const COMPUTER_SYSTEM_RESET: &str = "/Actions/ComputerSystem.Reset";
 
-#[derive(Default)]
-struct TaskRequests {
-    responses: VecDeque<(StatusCode, Value)>,
-    requests: Vec<String>,
+/// A state-changing request that reached the DPU BMC.
+#[derive(Debug)]
+struct Write {
+    method: Method,
+    path: String,
+    body: Value,
 }
 
-impl TaskRequests {
-    async fn respond(script: Arc<Mutex<Self>>, request: Request, next: Next) -> Response {
-        if !request.uri().path().starts_with(TASKS) {
-            return next.run(request).await;
-        }
+type Writes = Arc<Mutex<Vec<Write>>>;
 
-        let mut script = script.lock().unwrap();
-        script
-            .requests
-            .push(format!("{} {}", request.method(), request.uri()));
-        let (status, body) = script
-            .responses
-            .pop_front()
-            .unwrap_or((StatusCode::INTERNAL_SERVER_ERROR, Value::Null));
-        (status, Json(body)).into_response()
+/// Records every request that changes the BMC; reads pass through untouched.
+async fn record_writes(writes: Writes, request: Request, next: Next) -> Response {
+    if request.method() == Method::GET {
+        return next.run(request).await;
     }
+    let (parts, body) = request.into_parts();
+    let bytes = to_bytes(body, usize::MAX).await.unwrap();
+    writes.lock().unwrap().push(Write {
+        method: parts.method.clone(),
+        path: parts.uri.path().to_owned(),
+        body: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    });
+    next.run(Request::from_parts(parts, Body::from(bytes)))
+        .await
 }
 
-struct TaskBmcPool {
+/// Sends the DPU's BMC traffic to the mock BMC server and everything else to the simulator.
+struct DpuBmcPool {
     endpoint: Endpoint,
     http: libredfish::RedfishClientPool,
     sim: Arc<RedfishSim>,
 }
 
 #[async_trait]
-impl RedfishClientPool for TaskBmcPool {
+impl RedfishClientPool for DpuBmcPool {
     async fn create_client(
         &self,
         host: &str,
@@ -104,12 +101,14 @@ impl RedfishClientPool for TaskBmcPool {
 struct Fixture {
     env: Env,
     host: TestManagedHost,
-    script: Arc<Mutex<TaskRequests>>,
-    server: bmc_mock::CombinedServer,
+    writes: Writes,
+    // Keeps the mock BMC serving for the life of the test.
+    _server: bmc_mock::CombinedServer,
 }
 
 impl Fixture {
-    async fn new(pool: PgPool) -> Self {
+    /// `dpu_wait_time` is how long a restarted DPU is given to apply its factory reset.
+    async fn new(pool: PgPool, dpu_wait_time: chrono::Duration) -> Self {
         let machine = MachineInfo::Dpu(DpuMachineInfo::new(
             HardwareType::DellPowerEdgeR750,
             &mut TEST_MAC_POOL.lock().unwrap(),
@@ -120,22 +119,25 @@ impl Fixture {
         let (router, _) = bmc_mock::machine_router(
             &machine,
             Arc::new(callbacks),
-            "vanilla-bfb-recovery".into(),
+            "dpu-factory-reset".into(),
             false,
             MachineRouterOptions::default(),
         );
-        let script = Arc::new(Mutex::new(TaskRequests::default()));
+        let writes = Writes::default();
         let (server, url) = serve_https(
-            "vanilla-bfb-recovery",
+            "dpu-factory-reset",
             router.layer(from_fn({
-                let script = script.clone();
-                move |request, next| TaskRequests::respond(script.clone(), request, next)
+                let writes = writes.clone();
+                move |request, next| record_writes(writes.clone(), request, next)
             })),
         );
         let port = url.port().unwrap();
         let env = Env::builder(pool)
+            .configure_runtime(move |config| {
+                config.machine_state_controller.dpu_wait_time = dpu_wait_time;
+            })
             .with_controller_redfish_pool(move |sim, _credentials| {
-                Arc::new(TaskBmcPool {
+                Arc::new(DpuBmcPool {
                     endpoint: Endpoint {
                         host: url.host_str().unwrap().to_owned(),
                         port: Some(port),
@@ -169,57 +171,52 @@ impl Fixture {
             .await
             .unwrap();
         txn.commit().await.unwrap();
-        host.advance_state(waiting_for_task(host.dpu(0).id, SAVED_ID))
-            .await;
         Self {
             env,
             host,
-            script,
-            server,
+            writes,
+            _server: server,
         }
     }
 
-    async fn tick(
-        &mut self,
-        expected: impl IntoIterator<Item = (&'static str, StatusCode, Value)>,
-    ) {
-        let expected_requests = {
-            let mut script = self.script.lock().unwrap();
-            script.requests.clear();
-            expected
-                .into_iter()
-                .map(|(uri, status, body)| {
-                    script.responses.push_back((status, body));
-                    format!("GET {uri}")
-                })
-                .collect::<Vec<_>>()
-        };
+    fn dpu_id(&self) -> DpuMachineId {
+        self.host.dpu(0).id
+    }
+
+    async fn start_from(&self, state: DeconfiguringDpuState) {
+        self.host
+            .advance_state(deconfiguring(self.dpu_id(), state))
+            .await;
+    }
+
+    async fn state(&self) -> ManagedHostState {
+        self.host.host.machine().await.current_state().clone()
+    }
+
+    /// Runs one controller iteration and returns the BMC writes it made.
+    async fn tick(&mut self) -> Vec<Write> {
+        self.writes.lock().unwrap().clear();
         self.env.run_single_iteration_without_requeue().await;
-        let script = self.script.lock().unwrap();
-        assert_eq!(script.requests, expected_requests);
-        assert!(script.responses.is_empty());
+        std::mem::take(&mut *self.writes.lock().unwrap())
     }
 
-    async fn assert_error(&self, details: &[&str], includes_retry: bool) -> String {
+    /// Makes the host's current state older, as if `minutes` had passed since it was entered.
+    async fn age_state(&self, minutes: i64) {
         let machine = self.host.host.machine().await;
-        assert_eq!(
-            machine.current_state(),
-            &waiting_for_task(self.host.dpu(0).id, SAVED_ID),
+        let entered = chrono::Utc::now() - chrono::Duration::minutes(minutes);
+        let version = format!(
+            "V{}-T{}",
+            machine.state.version.version_nr(),
+            entered.timestamp_micros()
         );
-        let Some(PersistentStateHandlerOutcome::Error { err, .. }) =
-            machine.controller_state_outcome
-        else {
-            panic!(
-                "expected a persisted controller error, got {:?}",
-                machine.controller_state_outcome
-            );
-        };
-        assert!(err.contains(SAVED_ID), "{err}");
-        for detail in details {
-            assert!(err.contains(detail), "expected {detail:?} in {err:?}");
-        }
-        assert_eq!(err.contains("nico-admin-cli"), includes_retry, "{err}");
-        err
+        let mut txn = self.env.test_harness.db_txn().await;
+        sqlx::query("UPDATE machines SET controller_state_version = $1 WHERE id = $2")
+            .bind(version)
+            .bind(machine.id.to_string())
+            .execute(txn.as_mut())
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
     }
 }
 
@@ -231,168 +228,96 @@ fn deconfiguring(dpu: DpuMachineId, state: DeconfiguringDpuState) -> ManagedHost
     }
 }
 
-fn waiting_for_task(dpu: DpuMachineId, task_id: &str) -> ManagedHostState {
-    deconfiguring(
-        dpu,
-        DeconfiguringDpuState::WaitForInstallComplete {
-            task_id: task_id.into(),
-        },
-    )
+fn write_to<'a>(writes: &'a [Write], method: &Method, path_suffix: &str) -> Vec<&'a Write> {
+    writes
+        .iter()
+        .filter(|write| write.method == *method && write.path.ends_with(path_suffix))
+        .collect()
 }
 
-fn task(id: &str, state: &str, image: &str) -> Value {
-    json!({
-        "@odata.id": format!("{TASKS}/{id}"),
-        "@odata.type": "#Task.v1_4_3.Task",
-        "Id": id,
-        "TaskState": state,
-        "PercentComplete": 45,
-        "Payload": {
-            "HttpOperation": "POST",
-            "TargetUri": "/redfish/v1/UpdateService/Actions/UpdateService.SimpleUpdate",
-            "JsonBody": json!({"ImageURI": image, "Targets": [DPU_OS]}).to_string(),
-        },
-    })
-}
+fn assert_factory_reset_requests(writes: &[Write]) {
+    // The libredfish backend cannot stage the storage wipe, so only the UEFI reset is staged.
+    let bios = write_to(writes, &Method::PATCH, BIOS_SETTINGS);
+    assert_eq!(bios.len(), 1, "{writes:?}");
+    assert_eq!(bios[0].body, json!({"Attributes": {"ResetEfiVars": true}}));
 
-fn collection(members: Vec<Value>) -> Value {
-    json!({
-        "@odata.id": TASKS,
-        "@odata.type": "#TaskCollection.TaskCollection",
-        "Name": "Task Collection",
-        "Members@odata.count": members.len(),
-        "Members": members,
-    })
+    let restarts = write_to(writes, &Method::POST, COMPUTER_SYSTEM_RESET);
+    assert_eq!(restarts.len(), 1, "{writes:?}");
+    let reset_type = restarts[0].body["ResetType"].as_str().unwrap_or_default();
+    assert!(reset_type.contains("Restart"), "{writes:?}");
 }
 
 #[sqlx_test]
-async fn vanilla_bfb_recovers_after_task_history_is_lost(pool: PgPool) {
-    let mut fixture = Fixture::new(pool).await;
-    // Core still tracks the install, but the BMC task history is already empty.
+async fn staging_resets_uefi_and_restarts_the_dpu_instead_of_installing_a_bfb(pool: PgPool) {
+    let mut fixture = Fixture::new(pool, chrono::Duration::zero()).await;
     fixture
-        .tick([
-            (SAVED_TASK, StatusCode::NOT_FOUND, Value::Null),
-            (EXPANDED_TASKS, StatusCode::OK, collection(vec![])),
-        ])
-        .await;
-    let dpu = fixture.host.dpu(0).machine().await;
-    let dpu_id = fixture.host.dpu(0).id;
-    let address = dpu.bmc_addr().unwrap();
-    assert_eq!(address.port(), fixture.server.address.port());
-    let error = fixture.assert_error(&["HTTP 404"], true).await;
-    let command = format!(
-        "nico-admin-cli redfish --address {address} --username \"$BMC_USERNAME\" --password \"$BMC_PASSWORD\" simple-update --image-uri {IMAGE_URI} --target {DPU_OS}"
-    );
-    assert!(error.contains(&command), "{error}");
-
-    let completed = task("operator-retry", "Completed", IMAGE_URI);
-    fixture
-        .tick([
-            (SAVED_TASK, StatusCode::NOT_FOUND, Value::Null),
-            (
-                EXPANDED_TASKS,
-                StatusCode::OK,
-                collection(vec![completed.clone()]),
-            ),
-        ])
-        .await;
-    assert_eq!(
-        fixture.host.host.machine().await.current_state(),
-        &waiting_for_task(dpu_id, "operator-retry")
-    );
-
-    fixture
-        .tick([(REPLACEMENT_TASK, StatusCode::OK, completed)])
-        .await;
-    assert_eq!(
-        fixture.host.host.machine().await.current_state(),
-        &deconfiguring(dpu_id, DeconfiguringDpuState::WaitingForBootAfterBfbInstall)
-    );
-}
-
-#[sqlx_test]
-async fn vanilla_bfb_retains_diagnostics_for_a_reused_id_or_failed_install(pool: PgPool) {
-    let mut fixture = Fixture::new(pool).await;
-    let unrelated = task(SAVED_ID, "Completed", "http://bmc/forge.bfb");
-    let messages = json!([
-        {"MessageId": "Update.1.0.TransferFailed", "Message": "BFB transfer failed"},
-        {"MessageId": "Update.1.0.InstallFailed", "Message": "DPU restart rejected"}
-    ]);
-
-    let failed_cases = ["Exception", "Cancelled", "Killed"].map(|state| {
-        let mut failed = task(SAVED_ID, state, IMAGE_URI);
-        failed["Messages"] = messages.clone();
-        (
-            failed,
-            vec![state, "BFB transfer failed", "DPU restart rejected"],
-        )
-    });
-    let cases = std::iter::once((
-        unrelated,
-        vec!["does not identify the expected SimpleUpdate"],
-    ))
-    .chain(failed_cases);
-    for (tracked, diagnostics) in cases {
-        fixture
-            .tick([
-                (SAVED_TASK, StatusCode::OK, tracked.clone()),
-                (EXPANDED_TASKS, StatusCode::OK, collection(vec![tracked])),
-            ])
-            .await;
-        fixture.assert_error(&diagnostics, true).await;
-    }
-}
-
-#[sqlx_test]
-async fn vanilla_bfb_retries_a_transient_poll_and_reports_failed_scans(pool: PgPool) {
-    let mut fixture = Fixture::new(pool).await;
-    fixture
-        .tick([(SAVED_TASK, StatusCode::SERVICE_UNAVAILABLE, Value::Null)])
-        .await;
-    fixture
-        .assert_error(&["failed to poll", "503"], false)
+        .start_from(DeconfiguringDpuState::StagingFactoryReset)
         .await;
 
-    fixture
-        .tick([(
-            SAVED_TASK,
-            StatusCode::OK,
-            task(SAVED_ID, "Running", IMAGE_URI),
-        )])
-        .await;
-    let machine = fixture.host.host.machine().await;
-    assert_eq!(
-        machine.current_state(),
-        &waiting_for_task(fixture.host.dpu(0).id, SAVED_ID)
-    );
-    let Some(PersistentStateHandlerOutcome::Wait { reason, .. }) = machine.controller_state_outcome
-    else {
-        panic!(
-            "expected a persisted progress outcome, got {:?}",
-            machine.controller_state_outcome
-        );
-    };
+    let writes = fixture.tick().await;
+
+    assert_factory_reset_requests(&writes);
     assert!(
-        reason.contains(SAVED_ID) && reason.ends_with("45%"),
-        "{reason}"
+        writes
+            .iter()
+            .all(|write| !write.path.contains("UpdateService")),
+        "{writes:?}"
+    );
+    assert_eq!(
+        fixture.state().await,
+        deconfiguring(
+            fixture.dpu_id(),
+            DeconfiguringDpuState::WaitingForDpuRestart
+        )
+    );
+}
+
+#[sqlx_test]
+async fn persisted_bfb_install_states_resume_at_the_factory_reset(pool: PgPool) {
+    let mut fixture = Fixture::new(pool, chrono::Duration::zero()).await;
+    for legacy in [
+        DeconfiguringDpuState::InstallingBfb,
+        DeconfiguringDpuState::WaitForInstallComplete {
+            task_id: "tracked-bfb-task".into(),
+        },
+        DeconfiguringDpuState::WaitingForBootAfterBfbInstall,
+    ] {
+        fixture.start_from(legacy.clone()).await;
+
+        let writes = fixture.tick().await;
+
+        assert_factory_reset_requests(&writes);
+        assert_eq!(
+            fixture.state().await,
+            deconfiguring(
+                fixture.dpu_id(),
+                DeconfiguringDpuState::WaitingForDpuRestart
+            ),
+            "{legacy:?}"
+        );
+    }
+}
+
+#[sqlx_test]
+async fn dpu_is_complete_only_after_the_restart_settles(pool: PgPool) {
+    let mut fixture = Fixture::new(pool, chrono::Duration::minutes(5)).await;
+    fixture
+        .start_from(DeconfiguringDpuState::WaitingForDpuRestart)
+        .await;
+    let waiting = deconfiguring(
+        fixture.dpu_id(),
+        DeconfiguringDpuState::WaitingForDpuRestart,
     );
 
-    for (status, response, error) in [
-        (StatusCode::SERVICE_UNAVAILABLE, Value::Null, "503"),
-        (
-            StatusCode::OK,
-            collection(vec![json!({"@odata.id": REPLACEMENT_TASK})]),
-            "missing field",
-        ),
-    ] {
-        fixture
-            .tick([
-                (SAVED_TASK, StatusCode::NOT_FOUND, Value::Null),
-                (EXPANDED_TASKS, status, response),
-            ])
-            .await;
-        fixture
-            .assert_error(&["HTTP 404", "failed to scan", error], false)
-            .await;
-    }
+    let writes = fixture.tick().await;
+    assert!(writes.is_empty(), "{writes:?}");
+    assert_eq!(fixture.state().await, waiting);
+
+    fixture.age_state(6).await;
+    let writes = fixture.tick().await;
+    assert!(writes.is_empty(), "{writes:?}");
+    assert_eq!(
+        fixture.state().await,
+        deconfiguring(fixture.dpu_id(), DeconfiguringDpuState::Complete)
+    );
 }

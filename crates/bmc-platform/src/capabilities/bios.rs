@@ -141,6 +141,11 @@ pub trait Bios<B: Bmc>: Send + Sync {
         self.standard().clear_nvram(cx).await
     }
 
+    /// Requests that the platform wipe its onboard storage on the next boot.
+    async fn wipe_storage(&self, cx: &OpCx<'_, B>) -> Result<DriverOutcome, PlatformError> {
+        self.standard().wipe_storage(cx).await
+    }
+
     /// Whether the BIOS retries booting indefinitely; `None` when the platform
     /// has no such setting or the BIOS does not report it.
     async fn infinite_boot_enabled(&self, cx: &OpCx<'_, B>) -> Result<Option<bool>, PlatformError> {
