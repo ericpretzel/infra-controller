@@ -68,22 +68,44 @@ pub fn identify_generation<'a>(
     identify_generation_with_rules(DEFAULT_BLUEFIELD_MODEL_RULES, root_product, chassis_models)
 }
 
+/// Every generation recognized from ServiceRoot.Product and (Chassis.Id, Chassis.Model)
+/// pairs, unfiltered. Empty when no value is recognized. Callers that need to tell "no
+/// recognized model" apart from "recognized models conflict" use this with `identify_generation`.
+pub fn recognized_generations<'a>(
+    root_product: Option<&str>,
+    chassis_models: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Vec<BlueFieldGeneration> {
+    recognized_generations_with_rules(DEFAULT_BLUEFIELD_MODEL_RULES, root_product, chassis_models)
+}
+
 fn identify_generation_with_rules<'a>(
     rules: &[BlueFieldModelRule],
     root_product: Option<&str>,
     chassis_models: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) -> Option<BlueFieldGeneration> {
+    let generations = recognized_generations_with_rules(rules, root_product, chassis_models);
+    let (&generation, others) = generations.split_first()?;
+    others
+        .iter()
+        .all(|&other| other == generation)
+        .then_some(generation)
+}
+
+fn recognized_generations_with_rules<'a>(
+    rules: &[BlueFieldModelRule],
+    root_product: Option<&str>,
+    chassis_models: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Vec<BlueFieldGeneration> {
     let root_generation = root_product
         .and_then(|product| match_model(rules, ModelSource::ServiceRootProduct, product));
     let chassis_generations = chassis_models
         .into_iter()
         .filter(|(id, _)| is_dpu_product_chassis_id(id))
         .filter_map(|(_, model)| match_model(rules, ModelSource::ChassisModel, model));
-    let mut generations = root_generation.into_iter().chain(chassis_generations);
-    let generation = generations.next()?;
-    generations
-        .all(|other| other == generation)
-        .then_some(generation)
+    root_generation
+        .into_iter()
+        .chain(chassis_generations)
+        .collect()
 }
 
 fn match_model(

@@ -842,7 +842,10 @@ pub(super) async fn handle_waiting_for_oob_dhcp_acknowledgement(
     state: &ManagedHostStateSnapshot,
     ctx: &mut StateHandlerContext<'_, MachineStateHandlerContextObjects>,
 ) -> Result<StateHandlerOutcome<ManagedHostState>, StateHandlerError> {
-    let oob_mac_addresses = all_oob_interface_mac_addresses(state, ctx).await?;
+    // DPU OOB interfaces are not awaited: decommissioning wipes their storage, so
+    // they have no OS to DHCP with after the power cycle. Their suppression is still
+    // recorded in `handle_suppressing_oob_dhcp`.
+    let oob_mac_addresses = oob_interface_mac_addresses(state.host_snapshot.id.into(), ctx).await?;
     let pending_macs = pending_dhcp_acknowledgement_macs(oob_mac_addresses, ctx).await?;
     if !pending_macs.is_empty() {
         return Ok(StateHandlerOutcome::wait(format!(

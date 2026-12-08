@@ -408,6 +408,7 @@ async fn save_failure_evidence(
 fn core_config(rms_addr: SocketAddr) -> eyre::Result<toml::Table> {
     Ok(toml::from_str(&format!(
         r#"
+        bmc_backend = "drivers"
         [rms]
         api_url = "https://{rms_addr}"
         enforce_tls = false

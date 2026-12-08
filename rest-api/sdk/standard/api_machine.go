@@ -208,8 +208,9 @@ DecommissionMachine Decommission a Machine
 
 Start decommissioning a Machine that is not assigned to an Instance.
 The Machine must be in Core's `Ready`
-state. The operation is asynchronous; use the Machine status to
-observe workflow progress.
+state, the site must use the `drivers` BMC backend, and no attached DPU
+may be BlueField-4. The operation is asynchronous; use the Machine status
+to observe workflow progress.
 
 Org must have an Infrastructure Provider entity and own the Site that
 the Machine belongs to. User must have authorization role with

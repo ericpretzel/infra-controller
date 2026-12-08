@@ -15,6 +15,8 @@ This procedure uses `nico-admin-cli` against the Core gRPC API.
   - Host and DPU BMC credentials
   - Site-wide credentials
 - Release any instance and ensure the managed host has reached the `Ready` state. Hosts are already sanitized by NICo during the process of returning to `Ready`.
+- The site must set `bmc_backend = "drivers"`. Decommissioning is refused under the default `libredfish` backend, because it wipes DPU storage through the drivers backend.
+- No DPU on the host may be BlueField-4. The drivers backend cannot wipe BlueField-4 storage, so decommissioning refuses those hosts. A DPU whose model cannot be identified also blocks decommissioning.
 
 ## Start decommissioning
 
@@ -78,6 +80,7 @@ NICo performs these operations in order:
    settle (`dpu_wait_time`).
 1. Suppresses DHCP for host and DPU OOB
    interfaces, then power cycles the machine. DHCP Request packets coming from these interface MACs are dropped.
+   NICo waits for the host's OOB suppression to be acknowledged. It does not wait for the DPUs' OOB suppressions, because their storage was wiped and they have no OS.
 1. Suppresses DHCP for the host and DPU BMC interfaces.
 1. Factory-resets the host BMC and every DPU BMC.
 1. Deletes the managed host's per-device secrets and convergence records.

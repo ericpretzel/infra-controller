@@ -38,6 +38,7 @@ use state_controller::db_write_batch::DbWriteBatch;
 use state_controller::state_handler::{StateHandler, StateHandlerContext, StateHandlerError};
 use tonic::{Code, Request};
 
+use crate::cfg::file::{BmcBackend, CarbideConfig};
 use crate::tests::common::api_fixtures::instance::{
     default_os_config, default_tenant_config, single_interface_network_config,
 };
@@ -295,7 +296,14 @@ where
 
 #[crate::sqlx_test]
 async fn decommission_and_allocation_serialize_in_both_commit_orders(pool: sqlx::PgPool) {
-    let env = create_test_env(pool).await;
+    let env = create_test_env_with_overrides(
+        pool,
+        TestEnvOverrides {
+            config: Some(Box::new(drivers_bmc_backend_config())),
+            ..Default::default()
+        },
+    )
+    .await;
     let segment_id = env.create_vpc_and_tenant_segment().await;
 
     for (scenario, decommission_first) in [
@@ -734,6 +742,75 @@ async fn stale_supernic_unlock_rolls_back_before_a_fresh_iteration(pool: sqlx::P
             previous_version.version_nr() + 1
         );
     }
+}
+
+fn drivers_bmc_backend_config() -> CarbideConfig {
+    let mut config = get_config();
+    config.bmc_backend = BmcBackend::Drivers;
+    config
+}
+
+// Decommissioning wipes DPU storage through the drivers backend, so libredfish refuses it.
+#[crate::sqlx_test]
+async fn decommission_requires_drivers_bmc_backend(pool: sqlx::PgPool) {
+    let env = create_test_env(pool).await;
+    let managed_host = create_managed_host(&env).await;
+
+    let error = env
+        .api
+        .decommission_managed_host(Request::new(DecommissionManagedHostRequest {
+            machine_id: Some(managed_host.id),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::FailedPrecondition);
+    assert!(error.message().contains("bmc_backend"), "{error}");
+
+    let host = managed_host.host().db_machine(&env.pool).await;
+    assert!(!host.decommission_requested);
+}
+
+// The drivers backend cannot wipe BlueField-4 storage, so those DPUs are refused.
+#[crate::sqlx_test]
+async fn decommission_refuses_bluefield4_dpus(pool: sqlx::PgPool) {
+    let env = create_test_env_with_overrides(
+        pool,
+        TestEnvOverrides {
+            config: Some(Box::new(drivers_bmc_backend_config())),
+            ..Default::default()
+        },
+    )
+    .await;
+    let managed_host = create_managed_host(&env).await;
+    let dpu_id = managed_host.dpu().id;
+
+    sqlx::query(
+        "UPDATE machine_topologies
+         SET topology = jsonb_set(
+             topology,
+             '{discovery_data,Info,dmi_data,product_name}',
+             to_jsonb('BlueField-4 SmartNIC Main Card'::text)
+         )
+         WHERE machine_id = $1",
+    )
+    .bind(dpu_id)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+
+    let error = env
+        .api
+        .decommission_managed_host(Request::new(DecommissionManagedHostRequest {
+            machine_id: Some(managed_host.id),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::FailedPrecondition);
+    assert!(error.message().contains(&dpu_id.to_string()), "{error}");
+    assert!(error.message().contains("BlueField-4"), "{error}");
+
+    let host = managed_host.host().db_machine(&env.pool).await;
+    assert!(!host.decommission_requested);
 }
 
 // A BMC without an AC power cycle action leaves the host off and continues;

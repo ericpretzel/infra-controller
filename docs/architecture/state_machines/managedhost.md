@@ -855,7 +855,7 @@ restarts the DPU, and waits for the restart to settle again. It does not
 install a DPU image. The later `FactoryResettingBmcs` step completes the
 BlueField factory reset on the DPU BMC.
 
-The OOB DHCP wait checks the host and DPU OOB interface MACs, and the BMC DHCP
+The OOB DHCP wait checks the host OOB interface MACs, and the BMC DHCP
 wait checks the host and DPU BMC MACs. Each DHCP wait advances after every MAC
 it checks has a recorded suppression acknowledgement or qualifies to advance
 without one. Refer to

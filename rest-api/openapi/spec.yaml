@@ -13461,7 +13461,7 @@ paths:
         '404':
           $ref: '#/components/responses/NotFoundError'
         '412':
-          description: The Machine is assigned to an Instance, or is not in the required Core state.
+          description: The Machine is assigned to an Instance, or is not in the required Core state, the site does not use the `drivers` BMC backend, or a DPU is BlueField-4 or has an unidentified model.
           content:
             application/json:
               schema:
@@ -13484,8 +13484,9 @@ paths:
       description: |-
         Start decommissioning a Machine that is not assigned to an Instance.
         The Machine must be in Core's `Ready`
-        state. The operation is asynchronous; use the Machine status to
-        observe workflow progress.
+        state, the site must use the `drivers` BMC backend, and no attached DPU
+        may be BlueField-4. The operation is asynchronous; use the Machine status
+        to observe workflow progress.
 
         Org must have an Infrastructure Provider entity and own the Site that
         the Machine belongs to. User must have authorization role with

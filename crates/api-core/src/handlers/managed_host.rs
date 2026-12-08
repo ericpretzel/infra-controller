@@ -16,6 +16,7 @@
  */
 
 use ::rpc::forge as rpc;
+use carbide_machine_controller::handler::is_bf4_dmi_product;
 use carbide_uuid::machine::{HostMachineId, StableHostMachineId};
 use model::machine::ManagedHostState;
 use model::machine::machine_search_config::MachineSearchConfig;
@@ -24,6 +25,7 @@ use tonic::{Request, Response, Status};
 use crate::CarbideError;
 use crate::api::{Api, log_machine_id, log_request_data};
 use crate::auth::AuthContext;
+use crate::cfg::file::BmcBackend;
 use crate::handlers::primary_interface::{PrimaryInterfaceSelector, update_primary_interface};
 use crate::handlers::utils::{convert_and_log_machine_id, enqueue_boot_interface_reconciliation};
 
@@ -66,6 +68,48 @@ pub(crate) async fn decommission_managed_host(
     {
         return Err(CarbideError::FailedPrecondition(format!(
             "managed host {machine_id} cannot be decommissioned while instance {instance_id} exists"
+        ))
+        .into());
+    }
+
+    // Decommissioning wipes DPU storage through the drivers BMC backend. Libredfish cannot
+    // stage that wipe, so a DPU would keep its OS while its OOB DHCP is no longer awaited.
+    if !matches!(api.runtime_config.bmc_backend, BmcBackend::Drivers) {
+        return Err(CarbideError::FailedPrecondition(format!(
+            "managed host {machine_id} cannot be decommissioned because the site bmc_backend is not \"drivers\""
+        ))
+        .into());
+    }
+
+    // The drivers backend cannot wipe BlueField-4 storage, so those DPUs would keep their OS.
+    let dpus = db::machine::find_dpus_by_host_machine_id(&mut txn, &machine_id).await?;
+    let mut bf4_dpus = Vec::new();
+    let mut unidentified_dpus = Vec::new();
+    for dpu in &dpus {
+        let product_name = dpu
+            .status
+            .hardware_info
+            .as_ref()
+            .and_then(|info| info.dmi_data.as_ref())
+            .map(|dmi| dmi.product_name.trim())
+            .filter(|name| !name.is_empty());
+        match product_name {
+            Some(name) if is_bf4_dmi_product(name) => bf4_dpus.push(dpu.id.to_string()),
+            Some(_) => {}
+            None => unidentified_dpus.push(dpu.id.to_string()),
+        }
+    }
+    if !bf4_dpus.is_empty() {
+        return Err(CarbideError::FailedPrecondition(format!(
+            "managed host {machine_id} cannot be decommissioned because its BlueField-4 dpus cannot be wiped: {}",
+            bf4_dpus.join(", ")
+        ))
+        .into());
+    }
+    if !unidentified_dpus.is_empty() {
+        return Err(CarbideError::FailedPrecondition(format!(
+            "managed host {machine_id} cannot be decommissioned because the model of its dpus is unknown: {}",
+            unidentified_dpus.join(", ")
         ))
         .into());
     }

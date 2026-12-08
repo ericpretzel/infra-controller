@@ -1267,19 +1267,31 @@ impl EndpointExplorationReport {
     }
 
     /// Return `DpuModel` if the explored endpoint is a DPU.
+    /// Falls back to the DPU part number for BlueField-3 when model fields are missing or unrecognized.
     /// Return `Unknown` if no DPU generation is recognized or recognized generations conflict.
     pub fn identify_dpu(&self) -> Option<DpuModel> {
         self.is_dpu().then(|| {
-            bluefield_bmc::identify_generation(
-                self.service_root
-                    .as_ref()
-                    .and_then(|root| root.product.as_deref()),
+            let root_product = self
+                .service_root
+                .as_ref()
+                .and_then(|root| root.product.as_deref());
+            let chassis_models = || {
                 self.chassis
                     .iter()
-                    .filter_map(|chassis| Some((chassis.id.as_str(), chassis.model.as_deref()?))),
-            )
-            .map(DpuModel::from_generation)
-            .unwrap_or(DpuModel::Unknown)
+                    .filter_map(|chassis| Some((chassis.id.as_str(), chassis.model.as_deref()?)))
+            };
+            if bluefield_bmc::recognized_generations(root_product, chassis_models()).is_empty() {
+                // No model field is recognized, so use the BF3 part number. Conflicting
+                // recognized models never reach this branch.
+                return self
+                    .dpu_part_number()
+                    .filter(|part_number| is_bf3_dpu_part_number(part_number))
+                    .map(|_| DpuModel::BlueField3)
+                    .unwrap_or(DpuModel::Unknown);
+            }
+            bluefield_bmc::identify_generation(root_product, chassis_models())
+                .map(DpuModel::from_generation)
+                .unwrap_or(DpuModel::Unknown)
         })
     }
 
@@ -3571,6 +3583,60 @@ mod tests {
                 ("BlueField_0", Some("B4240V"), "N/A") => Some(DpuModel::BlueField4),
                 ("Bluefield", Some("B4240"), "BlueField-3 DPU") => Some(DpuModel::Unknown),
                 ("System", Some("BlueField-4"), "BlueField-3 DPU") => None,
+            }
+        );
+    }
+
+    #[test]
+    fn identify_dpu_does_not_use_part_number_to_resolve_conflicts() {
+        let report = EndpointExplorationReport {
+            systems: vec![ComputerSystem {
+                id: "Bluefield".to_string(),
+                ..Default::default()
+            }],
+            chassis: vec![
+                Chassis {
+                    id: "Card1".to_string(),
+                    model: Some("BlueField-3 DPU".to_string()),
+                    part_number: Some("900-9D3B6-00CV-AA0".to_string()),
+                    ..Default::default()
+                },
+                Chassis {
+                    id: "Bluefield_BMC".to_string(),
+                    model: Some("BlueField-2 DPU".to_string()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(report.identify_dpu(), Some(DpuModel::Unknown));
+    }
+
+    #[test]
+    fn identify_dpu_falls_back_to_bf3_part_number() {
+        value_scenarios!(
+            run = |(model, part_number): (Option<&str>, Option<&str>)| {
+                let report = EndpointExplorationReport {
+                    systems: vec![ComputerSystem {
+                        id: "Bluefield".to_string(),
+                        ..Default::default()
+                    }],
+                    chassis: vec![Chassis {
+                        id: "Card1".to_string(),
+                        model: model.map(str::to_string),
+                        part_number: part_number.map(str::to_string),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                };
+                report.identify_dpu()
+            };
+            "BF3 part number fallback" {
+                (None, Some("900-9D3B6-00CV-AA0")) => Some(DpuModel::BlueField3),
+                (Some("N/A"), Some("900-9D3B6-00CV-AA0")) => Some(DpuModel::BlueField3),
+                (None, Some("SN37B36732")) => Some(DpuModel::BlueField3),
+                (None, Some("900-9D4B4-CWAA-TSA")) => Some(DpuModel::Unknown),
+                (Some("NVIDIA BlueField 2 DPU"), Some("900-9D3B6-00CV-AA0")) => Some(DpuModel::BlueField2),
             }
         );
     }
