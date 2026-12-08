@@ -1848,9 +1848,16 @@ pub enum DeconfiguringHostState {
 #[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(tag = "state", rename_all = "lowercase")]
 pub enum DeconfiguringDpuState {
+    /// Stages the BlueField eMMC/NVMe wipe on the DPU BMC and restarts the DPU
+    /// so the wipe runs before DPF resources are removed. Skipped with a
+    /// warning where the backend cannot stage it.
+    StagingStorageWipe,
+    /// Waits for the restart that runs the storage wipe to settle.
+    WaitingForStorageWipe,
     DeletingFromDpf,
-    /// Stages the BlueField UEFI reset and eMMC/NVMe wipe on the DPU BMC, then
-    /// restarts the DPU so UEFI applies them before the BMC factory reset.
+    /// Stages the BlueField UEFI variable reset on the DPU BMC, then restarts
+    /// the DPU so UEFI applies it, along with any staged storage wipe, before
+    /// the BMC factory reset.
     StagingFactoryReset,
     /// Waits for the restart that applies the staged factory reset to settle.
     WaitingForDpuRestart,

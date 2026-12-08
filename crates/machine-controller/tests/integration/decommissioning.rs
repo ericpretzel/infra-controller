@@ -236,7 +236,7 @@ fn write_to<'a>(writes: &'a [Write], method: &Method, path_suffix: &str) -> Vec<
 }
 
 fn assert_factory_reset_requests(writes: &[Write]) {
-    // The libredfish backend cannot stage the storage wipe, so only the UEFI reset is staged.
+    // Only the UEFI reset is staged: the libredfish backend cannot stage the storage wipe.
     let bios = write_to(writes, &Method::PATCH, BIOS_SETTINGS);
     assert_eq!(bios.len(), 1, "{writes:?}");
     assert_eq!(bios[0].body, json!({"Attributes": {"ResetEfiVars": true}}));
@@ -273,6 +273,23 @@ async fn staging_resets_uefi_and_restarts_the_dpu_instead_of_installing_a_bfb(po
 }
 
 #[sqlx_test]
+async fn storage_wipe_is_skipped_on_libredfish_and_hands_off_to_the_factory_reset(pool: PgPool) {
+    let mut fixture = Fixture::new(pool, chrono::Duration::zero()).await;
+    fixture
+        .start_from(DeconfiguringDpuState::StagingStorageWipe)
+        .await;
+
+    // The libredfish backend cannot stage the wipe, so nothing is written to the BMC.
+    let writes = fixture.tick().await;
+
+    assert!(writes.is_empty(), "{writes:?}");
+    assert_eq!(
+        fixture.state().await,
+        deconfiguring(fixture.dpu_id(), DeconfiguringDpuState::StagingFactoryReset)
+    );
+}
+
+#[sqlx_test]
 async fn persisted_bfb_install_states_resume_at_the_factory_reset(pool: PgPool) {
     let mut fixture = Fixture::new(pool, chrono::Duration::zero()).await;
     for legacy in [
@@ -296,6 +313,30 @@ async fn persisted_bfb_install_states_resume_at_the_factory_reset(pool: PgPool) 
             "{legacy:?}"
         );
     }
+}
+
+#[sqlx_test]
+async fn storage_wipe_restart_settles_before_the_dpu_moves_on(pool: PgPool) {
+    let mut fixture = Fixture::new(pool, chrono::Duration::minutes(5)).await;
+    fixture
+        .start_from(DeconfiguringDpuState::WaitingForStorageWipe)
+        .await;
+    let waiting = deconfiguring(
+        fixture.dpu_id(),
+        DeconfiguringDpuState::WaitingForStorageWipe,
+    );
+
+    let writes = fixture.tick().await;
+    assert!(writes.is_empty(), "{writes:?}");
+    assert_eq!(fixture.state().await, waiting);
+
+    fixture.age_state(6).await;
+    let writes = fixture.tick().await;
+    assert!(writes.is_empty(), "{writes:?}");
+    assert_eq!(
+        fixture.state().await,
+        deconfiguring(fixture.dpu_id(), DeconfiguringDpuState::StagingFactoryReset)
+    );
 }
 
 #[sqlx_test]

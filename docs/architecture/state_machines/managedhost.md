@@ -846,12 +846,14 @@ stateDiagram-v2
 ```
 
 `DeconfiguringHost` disables lockdown, unlocks managed SuperNICs, resets UEFI
-settings, and clears the host UEFI password. `DeconfiguringDpus` removes DPF
-resources when applicable, then stages the BlueField UEFI variable reset (and,
-where supported, the eMMC/NVMe wipe) on every DPU BMC, restarts the DPU, and
-waits for the restart to settle. It does not install a DPU image. The later
-`FactoryResettingBmcs` step completes the BlueField factory reset on the DPU
-BMC.
+settings, and clears the host UEFI password. `DeconfiguringDpus` stages the
+BlueField eMMC/NVMe wipe (where supported) on every DPU BMC and restarts the
+DPU so the wipe runs. It waits for that restart to settle on every DPU, then
+removes DPF resources when applicable and waits for the DPUNode, DPUDevices,
+and DPUs to drain. It then stages the BlueField UEFI variable reset,
+restarts the DPU, and waits for the restart to settle again. It does not
+install a DPU image. The later `FactoryResettingBmcs` step completes the
+BlueField factory reset on the DPU BMC.
 
 The OOB DHCP wait checks the host and DPU OOB interface MACs, and the BMC DHCP
 wait checks the host and DPU BMC MACs. Each DHCP wait advances after every MAC

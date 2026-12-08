@@ -63,12 +63,19 @@ NICo performs these operations in order:
 1. Resets the host BIOS/UEFI settings to factory defaults.
 1. Clears the host UEFI administrator password. If the platform schedules a
    Redfish job, NICo restarts the host and waits for the job to complete.
-1. Deletes DPF resources when DPF provisioned the host.
-1. Stages the DPU UEFI variable reset on every DPU BMC. On BlueField-3 DPUs
-   managed through the `drivers` BMC backend, it also stages an eMMC and NVMe
-   wipe. NICo then restarts each DPU so UEFI applies the staged settings, and
-   waits for the restart to settle (`dpu_wait_time`). BlueField-4 DPUs and the
-   default `libredfish` backend skip the storage wipe and log a warning.
+1. Stages an eMMC and NVMe wipe on every DPU BMC, then restarts each DPU so the
+   wipe runs before DPF resources are removed. NICo waits for the restart to
+   settle (`dpu_wait_time`), which is a time-based check and not a confirmed
+   wipe-completion signal. Only BlueField-3 DPUs managed through the `drivers`
+   BMC backend support the wipe. BlueField-4 DPUs and the default `libredfish`
+   backend skip the wipe and the restart, and log a warning.
+1. Deletes the host's DPF resources when DPF provisioned the host. This starts
+   only after every DPU has finished its wipe restart. NICo waits until the
+   DPUNode, every DPUDevice, and every DPU resource are gone before it deletes
+   the host's BMC credential Secrets and continues.
+1. Stages the DPU UEFI variable reset on every DPU BMC, then restarts each DPU
+   so UEFI applies the reset. NICo waits for the restart to
+   settle (`dpu_wait_time`).
 1. Suppresses DHCP for host and DPU OOB
    interfaces, then power cycles the machine. DHCP Request packets coming from these interface MACs are dropped.
 1. Suppresses DHCP for the host and DPU BMC interfaces.

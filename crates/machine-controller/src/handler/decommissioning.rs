@@ -41,11 +41,28 @@ use state_controller::state_handler::{
 };
 
 use crate::context::MachineStateHandlerContextObjects;
-use crate::dpf::{DpfOperations, dpf_dpudevices_and_dpunode_crs_noexist};
+use crate::dpf::DpfOperations;
 use crate::redfish::{
     host_power_control, poll_idrac_job, power_state, power_state_name,
     reset_bmc_to_factory_defaults,
 };
+
+/// Picks the DPU to advance. DPF deletion covers the whole host, so every DPU
+/// must finish its storage wipe before any DPU is advanced from `DeletingFromDpf`.
+/// DPUs still to be wiped are restarted before any DPU waits, so the waits overlap.
+fn next_dpu_to_deconfigure(
+    dpu_states: &HashMap<DpuMachineId, DeconfiguringDpuState>,
+) -> Option<(&DpuMachineId, &DeconfiguringDpuState)> {
+    dpu_states
+        .iter()
+        .filter(|(_, dpu_state)| !matches!(dpu_state, DeconfiguringDpuState::Complete))
+        .min_by_key(|(_, dpu_state)| match dpu_state {
+            DeconfiguringDpuState::StagingStorageWipe => 0,
+            DeconfiguringDpuState::WaitingForStorageWipe => 1,
+            DeconfiguringDpuState::DeletingFromDpf => 2,
+            _ => 3,
+        })
+}
 
 fn deconfiguring_dpus_after_host_reset(state: &ManagedHostStateSnapshot) -> ManagedHostState {
     ManagedHostState::Decommissioning {
@@ -53,16 +70,7 @@ fn deconfiguring_dpus_after_host_reset(state: &ManagedHostStateSnapshot) -> Mana
             dpu_states: state
                 .dpu_snapshots
                 .iter()
-                .map(|dpu| {
-                    (
-                        dpu.id,
-                        if state.host_snapshot.config.dpf.used_for_ingestion {
-                            DeconfiguringDpuState::DeletingFromDpf
-                        } else {
-                            DeconfiguringDpuState::StagingFactoryReset
-                        },
-                    )
-                })
+                .map(|dpu| (dpu.id, DeconfiguringDpuState::StagingStorageWipe))
                 .collect(),
         },
     }
@@ -448,10 +456,7 @@ pub(super) async fn handle_deconfiguring_dpus(
         ));
     }
 
-    let Some((&dpu_id, dpu_state)) = dpu_states
-        .iter()
-        .find(|(_, dpu_state)| !matches!(dpu_state, DeconfiguringDpuState::Complete))
-    else {
+    let Some((&dpu_id, dpu_state)) = next_dpu_to_deconfigure(dpu_states) else {
         return Ok(StateHandlerOutcome::transition(
             ManagedHostState::Decommissioning {
                 decommissioning_state: DecommissioningState::SuppressingOobDhcp,
@@ -475,6 +480,59 @@ pub(super) async fn handle_deconfiguring_dpus(
     };
 
     match dpu_state {
+        DeconfiguringDpuState::StagingStorageWipe => {
+            let next = if state.host_snapshot.config.dpf.used_for_ingestion {
+                DeconfiguringDpuState::DeletingFromDpf
+            } else {
+                DeconfiguringDpuState::StagingFactoryReset
+            };
+            let bmc = ctx.services.connect_bmc(dpu).await?;
+            let wiped = bmc
+                .bios()
+                .map_err(|error| platform_error("bios", error.into()))?
+                .wipe_storage()
+                .await;
+            match wiped {
+                Ok(_) => {}
+                // BlueField-4 and the libredfish backend cannot stage the wipe;
+                // the UEFI reset and BMC factory reset still apply.
+                Err(PlatformError::Unsupported) => {
+                    tracing::warn!(
+                        %dpu_id,
+                        "DPU storage wipe is not supported; continuing decommissioning without it"
+                    );
+                    return Ok(transition_dpu(next));
+                }
+                Err(error) => {
+                    return Err(StateHandlerError::GenericError(eyre::eyre!(
+                        "failed to stage DPU {dpu_id} storage wipe: {error}"
+                    )));
+                }
+            }
+            // The wipe runs at boot, so restart the DPU before DPF resources are removed.
+            host_power_control(&bmc, dpu, ResetType::ForceRestart, ctx)
+                .await
+                .map_err(|error| {
+                    StateHandlerError::GenericError(eyre::eyre!(
+                        "failed to restart DPU {dpu_id} to run the storage wipe: {error}"
+                    ))
+                })?;
+            Ok(transition_dpu(DeconfiguringDpuState::WaitingForStorageWipe))
+        }
+        DeconfiguringDpuState::WaitingForStorageWipe => {
+            let restarted_at = state.host_snapshot.state.version.timestamp();
+            if super::wait(&restarted_at, dpu_restart_wait) {
+                return Ok(StateHandlerOutcome::wait(format!(
+                    "waiting {dpu_restart_wait} for DPU {dpu_id} to run its storage wipe after restart"
+                )));
+            }
+            let next = if state.host_snapshot.config.dpf.used_for_ingestion {
+                DeconfiguringDpuState::DeletingFromDpf
+            } else {
+                DeconfiguringDpuState::StagingFactoryReset
+            };
+            Ok(transition_dpu(next))
+        }
         DeconfiguringDpuState::DeletingFromDpf => {
             let dpf_sdk = dpf_sdk.ok_or_else(|| {
                 StateHandlerError::GenericError(eyre::eyre!(
@@ -509,13 +567,19 @@ pub(super) async fn handle_deconfiguring_dpus(
                         state.host_snapshot.id
                     ))
                 })?;
-            if !dpf_dpudevices_and_dpunode_crs_noexist(state, dpf_sdk)
-                .await
-                .map_err(|error| StateHandlerError::GenericError(error.into()))?
-            {
-                return Ok(StateHandlerOutcome::wait(
-                    "waiting for managed host DPF resources to be deleted".to_string(),
-                ));
+            // Wait for the DPUNode, every DPUDevice and every DPU CR to drain. Unlike the
+            // credential Secret cleanup below, this does not depend on the DPF version.
+            // A partially drained set is an expected, transient state, so it is a wait.
+            for dpu_dpf_id in &dpu_dpf_ids {
+                if !dpf_sdk
+                    .bmc_credential_resources_gone(&host_dpf_id, dpu_dpf_id)
+                    .await
+                    .map_err(|error| StateHandlerError::GenericError(error.into()))?
+                {
+                    return Ok(StateHandlerOutcome::wait(
+                        "waiting for managed host DPF resources to be deleted".to_string(),
+                    ));
+                }
             }
             if !dpf_sdk
                 .delete_host_bmc_credential_secrets(&host_dpf_id, &dpu_dpf_ids)
@@ -526,9 +590,18 @@ pub(super) async fn handle_deconfiguring_dpus(
                     "waiting for managed host BMC credential Secrets to be deleted".to_string(),
                 ));
             }
+            // The deletion was host-wide, so move every DPU that was waiting on it.
             let next_states = dpu_states
-                .keys()
-                .map(|&id| (id, DeconfiguringDpuState::StagingFactoryReset))
+                .iter()
+                .map(|(&id, dpu_state)| {
+                    let next = match dpu_state {
+                        DeconfiguringDpuState::DeletingFromDpf => {
+                            DeconfiguringDpuState::StagingFactoryReset
+                        }
+                        other => other.clone(),
+                    };
+                    (id, next)
+                })
                 .collect();
             Ok(StateHandlerOutcome::transition(
                 ManagedHostState::Decommissioning {
@@ -538,14 +611,15 @@ pub(super) async fn handle_deconfiguring_dpus(
                 },
             ))
         }
-        // Predecessor states resume at the factory reset: it is idempotent, so a
-        // DPU that already took the vanilla BFB is reset the same way.
+        // Predecessor states resume here. They run after DPF deletion and have
+        // already had their disk replaced by the vanilla BFB, so they stage no
+        // storage wipe.
         DeconfiguringDpuState::StagingFactoryReset
         | DeconfiguringDpuState::InstallingBfb
         | DeconfiguringDpuState::WaitForInstallComplete { .. }
         | DeconfiguringDpuState::WaitingForBootAfterBfbInstall => {
             let bmc = ctx.services.connect_bmc(dpu).await?;
-            // Both stage on the DPU BMC and take effect when UEFI next boots.
+            // Takes effect when UEFI next boots, which the restart below triggers.
             bmc.bios()
                 .map_err(|error| platform_error("bios", error.into()))?
                 .reset()
@@ -555,25 +629,6 @@ pub(super) async fn handle_deconfiguring_dpus(
                         "failed to stage DPU {dpu_id} UEFI reset: {error}"
                     ))
                 })?;
-            let wiped = bmc
-                .bios()
-                .map_err(|error| platform_error("bios", error.into()))?
-                .wipe_storage()
-                .await;
-            match wiped {
-                Ok(_) => {}
-                // BlueField-4 and the libredfish backend cannot stage the wipe;
-                // the UEFI reset and BMC factory reset still apply.
-                Err(PlatformError::Unsupported) => tracing::warn!(
-                    %dpu_id,
-                    "DPU storage wipe is not supported; continuing decommissioning without it"
-                ),
-                Err(error) => {
-                    return Err(StateHandlerError::GenericError(eyre::eyre!(
-                        "failed to stage DPU {dpu_id} storage wipe: {error}"
-                    )));
-                }
-            }
             host_power_control(&bmc, dpu, ResetType::ForceRestart, ctx)
                 .await
                 .map_err(|error| {
@@ -1027,4 +1082,64 @@ async fn delete_managed_credentials(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::str::FromStr;
+
+    use super::*;
+
+    fn dpu_id(id: &str) -> DpuMachineId {
+        DpuMachineId::from_str(id).unwrap()
+    }
+
+    #[test]
+    fn dpus_are_wiped_before_any_dpu_is_deleted_from_dpf() {
+        let first = dpu_id("fm100ds7blqjsadm2uuh3qqbf1h7k8pmf47um6v9uckrg7l03po8mhqgvng");
+        let second = dpu_id("fm100ds27v4uuq7sgs4gsjummskt0b3tedugtpevjrbfh6su081n9jufcq0");
+
+        for (name, first_state, second_state, expected) in [
+            (
+                "restarts every DPU before any waits",
+                DeconfiguringDpuState::WaitingForStorageWipe,
+                DeconfiguringDpuState::StagingStorageWipe,
+                DeconfiguringDpuState::StagingStorageWipe,
+            ),
+            (
+                "waits for every wipe before deleting from DPF",
+                DeconfiguringDpuState::DeletingFromDpf,
+                DeconfiguringDpuState::WaitingForStorageWipe,
+                DeconfiguringDpuState::WaitingForStorageWipe,
+            ),
+            (
+                "deletes from DPF before the factory reset",
+                DeconfiguringDpuState::StagingFactoryReset,
+                DeconfiguringDpuState::DeletingFromDpf,
+                DeconfiguringDpuState::DeletingFromDpf,
+            ),
+            (
+                "skips completed DPUs",
+                DeconfiguringDpuState::Complete,
+                DeconfiguringDpuState::WaitingForDpuRestart,
+                DeconfiguringDpuState::WaitingForDpuRestart,
+            ),
+        ] {
+            // The order of the map must not matter.
+            for (a, b) in [
+                ((first, &first_state), (second, &second_state)),
+                ((second, &second_state), (first, &first_state)),
+            ] {
+                let dpu_states = HashMap::from([(a.0, a.1.clone()), (b.0, b.1.clone())]);
+                assert_eq!(
+                    next_dpu_to_deconfigure(&dpu_states).map(|(_, state)| state),
+                    Some(&expected),
+                    "{name}"
+                );
+            }
+        }
+
+        let all_complete = HashMap::from([(first, DeconfiguringDpuState::Complete)]);
+        assert_eq!(next_dpu_to_deconfigure(&all_complete), None);
+    }
 }

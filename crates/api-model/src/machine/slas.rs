@@ -102,7 +102,7 @@ pub const DECOMMISSIONING_SUPPRESSING_SITE_EXPLORER: Duration = Duration::from_s
 pub const DECOMMISSIONING_DECONFIGURING_HOST: Duration = Duration::from_secs(40 * 60);
 
 /// SLA for DPU deconfiguration during decommissioning (DPF delete and/or the
-/// staged UEFI reset and storage wipe plus DPU restart).
+/// storage wipe restart, then the staged UEFI reset and DPU restart).
 pub const DECOMMISSIONING_DECONFIGURING_DPUS: Duration = Duration::from_secs(40 * 60);
 
 /// SLA for recording OOB DHCP suppression during decommissioning.
